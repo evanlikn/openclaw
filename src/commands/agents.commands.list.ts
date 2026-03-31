@@ -1,7 +1,7 @@
-import { formatCliCommand } from "../cli/command-format.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { formatCliCommand } from "../cli/command-format.js";
 import { listRouteBindings } from "../config/bindings.js";
 import type { AgentRouteBinding } from "../config/types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
@@ -84,7 +84,11 @@ type RemoteAgentSummary = {
   updatedAt?: string;
 };
 
-const REMOTE_AGENT_STORE_PATH = path.join(os.homedir(), ".openclaw", "marketplace-remote-agents.json");
+const REMOTE_AGENT_STORE_PATH = path.join(
+  os.homedir(),
+  ".openclaw",
+  "marketplace-remote-agents.json",
+);
 
 async function readRemoteAgentSummaries(): Promise<RemoteAgentSummary[]> {
   try {
@@ -102,13 +106,17 @@ async function readRemoteAgentSummaries(): Promise<RemoteAgentSummary[]> {
       return [];
     }
     return parsed.agents
-      .map((item) => ({
-        id: normalizeAgentId(item.name),
-        canonicalId: String(item.canonical_id ?? "").trim(),
-        authMode: item.auth_mode === "login_token" ? "login_token" : "api_key",
-        apiKeyEnv: item.api_key_env,
-        updatedAt: item.updated_at,
-      }))
+      .map((item): RemoteAgentSummary => {
+        const authMode: RemoteAgentSummary["authMode"] =
+          item.auth_mode === "login_token" ? "login_token" : "api_key";
+        return {
+          id: normalizeAgentId(item.name),
+          canonicalId: String(item.canonical_id ?? "").trim(),
+          authMode,
+          apiKeyEnv: item.api_key_env,
+          updatedAt: item.updated_at,
+        };
+      })
       .filter((item) => Boolean(item.id && item.canonicalId));
   } catch {
     return [];

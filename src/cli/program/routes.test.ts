@@ -203,7 +203,15 @@ describe("program routes", () => {
   it("routes agents list and forwards include-remote flag", async () => {
     const route = expectRoute(["agents", "list"]);
     await expect(
-      route?.run(["node", "openclaw", "agents", "list", "--json", "--bindings", "--include-remote"]),
+      route?.run([
+        "node",
+        "openclaw",
+        "agents",
+        "list",
+        "--json",
+        "--bindings",
+        "--include-remote",
+      ]),
     ).resolves.toBe(true);
     expect(agentsListCommandMock).toHaveBeenCalledWith(
       { json: true, bindings: true, includeRemote: true },

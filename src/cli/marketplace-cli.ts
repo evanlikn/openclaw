@@ -5,10 +5,25 @@ import path from "node:path";
 import type { Command } from "commander";
 import { WebSocket } from "ws";
 import { agentCommand } from "../agents/agent-command.js";
-import { createDefaultDeps } from "./deps.js";
-import { loadConfig } from "../config/config.js";
 import { buildAgentSummaries } from "../commands/agents.config.js";
+import {
+  DEFAULT_GATEWAY_DAEMON_RUNTIME,
+  isGatewayDaemonRuntime,
+} from "../commands/daemon-runtime.js";
+import { loadConfig, resolveGatewayPort } from "../config/config.js";
+import { resolveProviderProgramArguments } from "../daemon/program-args.js";
+import { buildServiceEnvironment } from "../daemon/service-env.js";
+import type { GatewayService } from "../daemon/service.js";
+import { resolveGatewayService } from "../daemon/service.js";
 import { normalizeAgentId } from "../routing/session-key.js";
+import {
+  runServiceRestart,
+  runServiceStart,
+  runServiceStop,
+  runServiceUninstall,
+} from "./daemon-cli/lifecycle-core.js";
+import { createDaemonActionContext, installDaemonServiceAndEmit } from "./daemon-cli/response.js";
+import { createDefaultDeps } from "./deps.js";
 
 type PublishAgentOptions = {
   accessToken?: string;
@@ -31,6 +46,16 @@ type ProviderStartOptions = {
   marketBaseUrl?: string;
   maxConcurrency?: number;
   heartbeatMs?: number;
+};
+
+type ProviderDaemonInstallOptions = ProviderStartOptions & {
+  runtime?: string;
+  force?: boolean;
+  json?: boolean;
+};
+
+type ProviderDaemonLifecycleOptions = {
+  json?: boolean;
 };
 
 type AuthLoginOptions = {
@@ -137,8 +162,17 @@ const REMOTE_AGENT_STORE_PATH = path.join(
   ".openclaw",
   "marketplace-remote-agents.json",
 );
-const REMOTE_AGENT_CONVERSATION_DIR = path.join(os.homedir(), ".openclaw", "marketplace-conversations");
+const REMOTE_AGENT_CONVERSATION_DIR = path.join(
+  os.homedir(),
+  ".openclaw",
+  "marketplace-conversations",
+);
 const REMOTE_AGENT_LOG_PATH = path.join(os.homedir(), ".openclaw", "marketplace-invocations.jsonl");
+const PROVIDER_LAUNCHD_LABEL = "ai.openclaw.provider";
+const PROVIDER_SYSTEMD_UNIT = "openclaw-provider.service";
+const PROVIDER_WINDOWS_TASK_NAME = "OpenClaw Provider";
+const PROVIDER_TASK_SCRIPT_NAME = "provider.cmd";
+const PROVIDER_LOG_PREFIX = "provider";
 
 type PublisherCredential = {
   access_token: string;
@@ -161,6 +195,35 @@ function getMarketBaseUrl(override?: string): string {
     process.env.OPENCLAW_MARKET_BASE_URL ??
     DEFAULT_MARKET_BASE_URL
   );
+}
+
+function buildProviderServiceEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = baseEnv ?? process.env;
+  return {
+    ...env,
+    OPENCLAW_LAUNCHD_LABEL: PROVIDER_LAUNCHD_LABEL,
+    OPENCLAW_SYSTEMD_UNIT: PROVIDER_SYSTEMD_UNIT,
+    OPENCLAW_WINDOWS_TASK_NAME: PROVIDER_WINDOWS_TASK_NAME,
+    OPENCLAW_TASK_SCRIPT_NAME: PROVIDER_TASK_SCRIPT_NAME,
+    OPENCLAW_LOG_PREFIX: PROVIDER_LOG_PREFIX,
+    OPENCLAW_SERVICE_KIND: "provider",
+  };
+}
+
+function createProviderService(): GatewayService {
+  const base = resolveGatewayService();
+  return {
+    ...base,
+    stage: (args) => base.stage({ ...args, env: buildProviderServiceEnv(args.env) }),
+    install: (args) => base.install({ ...args, env: buildProviderServiceEnv(args.env) }),
+    uninstall: (args) => base.uninstall({ ...args, env: buildProviderServiceEnv(args.env) }),
+    stop: (args) => base.stop({ ...args, env: buildProviderServiceEnv(args.env) }),
+    restart: (args) => base.restart({ ...args, env: buildProviderServiceEnv(args.env) }),
+    isLoaded: (args) =>
+      base.isLoaded({ ...args, env: buildProviderServiceEnv(args.env ?? process.env) }),
+    readCommand: (env) => base.readCommand(buildProviderServiceEnv(env)),
+    readRuntime: (env) => base.readRuntime(buildProviderServiceEnv(env)),
+  };
 }
 
 function assertCanonicalId(raw: string): string {
@@ -214,7 +277,10 @@ async function readRemoteAgentStore(): Promise<RemoteAgentStore> {
   }
 }
 
-function findRemoteAgentByNameOrNull(store: RemoteAgentStore, nameInput: string): RemoteAgentRecord | null {
+function findRemoteAgentByNameOrNull(
+  store: RemoteAgentStore,
+  nameInput: string,
+): RemoteAgentRecord | null {
   const normalized = normalizeAgentId(nameInput);
   const byName = store.agents.find((item) => item.name === normalized);
   if (byName) {
@@ -270,7 +336,9 @@ async function refreshPublisherTokenIfNeeded(params: {
   publisher: PublisherCredential;
 }): Promise<PublisherCredential> {
   const expireTs = new Date(params.publisher.expires_at).getTime();
-  if (expireTs - Date.now() > 60_000) return params.publisher;
+  if (expireTs - Date.now() > 60_000) {
+    return params.publisher;
+  }
   if (!params.publisher.refresh_token) {
     throw new Error(
       "Marketplace token expired and no refresh token available. Run: openclaw auth login",
@@ -301,8 +369,12 @@ async function getPublisherAccessToken(params: {
   override?: string;
   marketBaseUrl: string;
 }): Promise<string> {
-  if (params.override) return params.override;
-  if (process.env.OPENCLAW_MARKET_ACCESS_TOKEN) return process.env.OPENCLAW_MARKET_ACCESS_TOKEN;
+  if (params.override) {
+    return params.override;
+  }
+  if (process.env.OPENCLAW_MARKET_ACCESS_TOKEN) {
+    return process.env.OPENCLAW_MARKET_ACCESS_TOKEN;
+  }
   const stored = await readCredential();
   if (!stored?.publisher) {
     throw new Error(
@@ -442,13 +514,13 @@ async function publishAgentCommand(agentId: string, options: PublishAgentOptions
   }
   const data = JSON.parse(text) as PublishResponse;
   console.log(JSON.stringify(data, null, 2));
-  console.log(
-    `next: openclaw provider start --listing ${data.listing_id} --agent ${summary.id}`,
-  );
+  console.log(`next: openclaw provider start --listing ${data.listing_id} --agent ${summary.id}`);
 }
 
 function parseInputToMessage(input: unknown): string {
-  if (typeof input === "string") return input;
+  if (typeof input === "string") {
+    return input;
+  }
   try {
     return JSON.stringify(input);
   } catch {
@@ -457,14 +529,18 @@ function parseInputToMessage(input: unknown): string {
 }
 
 function extractAgentOutput(result: unknown): string {
-  if (!result || typeof result !== "object") return "";
+  if (!result || typeof result !== "object") {
+    return "";
+  }
   const payloads = Reflect.get(result, "payloads");
   if (!Array.isArray(payloads)) {
     return "";
   }
   const lines: string[] = [];
   for (const payload of payloads) {
-    if (!payload || typeof payload !== "object") continue;
+    if (!payload || typeof payload !== "object") {
+      continue;
+    }
     const text = Reflect.get(payload, "text");
     if (typeof text === "string" && text.trim()) {
       lines.push(text.trim());
@@ -473,7 +549,10 @@ function extractAgentOutput(result: unknown): string {
   return lines.join("\n");
 }
 
-async function executeLocalAgent(agentId: string, input: unknown): Promise<{
+async function executeLocalAgent(
+  agentId: string,
+  input: unknown,
+): Promise<{
   output: string;
   token_usage: { input_tokens: number; output_tokens: number };
 }> {
@@ -539,11 +618,21 @@ async function runProviderTunnel(params: {
   ws.on("message", async (raw) => {
     let msg: InvokeStartMessage | null = null;
     try {
-      msg = JSON.parse(String(raw)) as InvokeStartMessage;
+      const rawText =
+        typeof raw === "string"
+          ? raw
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString("utf8")
+            : raw instanceof ArrayBuffer
+              ? Buffer.from(raw).toString("utf8")
+              : Buffer.from(raw).toString("utf8");
+      msg = JSON.parse(rawText) as InvokeStartMessage;
     } catch {
       msg = null;
     }
-    if (!msg || msg.type !== "invoke.start") return;
+    if (!msg || msg.type !== "invoke.start") {
+      return;
+    }
     currentConcurrency += 1;
     const startedAt = Date.now();
     try {
@@ -584,17 +673,27 @@ async function runProviderTunnel(params: {
 
   await new Promise<void>((resolve, reject) => {
     let settled = false;
+    const cleanupSignals = () => {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    };
     const complete = () => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
+      cleanupSignals();
       if (heartbeat) {
         clearInterval(heartbeat);
       }
       resolve();
     };
     const fail = (message: string) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
+      cleanupSignals();
       if (heartbeat) {
         clearInterval(heartbeat);
       }
@@ -614,14 +713,14 @@ async function runProviderTunnel(params: {
       }
       fail(`provider tunnel error: ${String(err)}`);
     });
-    const onSignal = () => {
+    function onSignal() {
       shuttingDown = true;
       try {
         ws.close();
       } finally {
         complete();
       }
-    };
+    }
     process.once("SIGINT", onSignal);
     process.once("SIGTERM", onSignal);
   });
@@ -693,7 +792,7 @@ async function listOwnPublisherListings(params: {
   return (JSON.parse(text) as PublisherListingsResponse).items;
 }
 
-async function providerStartCommand(options: ProviderStartOptions): Promise<void> {
+async function providerRunOnceCommand(options: ProviderStartOptions): Promise<void> {
   const marketBaseUrl = getMarketBaseUrl(options.marketBaseUrl);
   const accessToken = await getPublisherAccessToken({
     override: options.accessToken,
@@ -707,7 +806,9 @@ async function providerStartCommand(options: ProviderStartOptions): Promise<void
       throw new Error("Do not combine --all with --listing/--agent");
     }
     const cfg = loadConfig();
-    const localAgentSet = new Set(buildAgentSummaries(cfg).map((item) => normalizeAgentId(item.id)));
+    const localAgentSet = new Set(
+      buildAgentSummaries(cfg).map((item) => normalizeAgentId(item.id)),
+    );
     const items = await listOwnPublisherListings({ marketBaseUrl, accessToken });
     const targets = items
       .map((item) => ({
@@ -818,6 +919,210 @@ async function providerStartCommand(options: ProviderStartOptions): Promise<void
   });
 }
 
+async function providerRunCommand(options: ProviderStartOptions): Promise<void> {
+  let stopping = false;
+  const onSignal = () => {
+    stopping = true;
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
+  let retries = 0;
+  while (!stopping) {
+    try {
+      await providerRunOnceCommand(options);
+      if (!stopping) {
+        throw new Error("provider tunnel exited unexpectedly");
+      }
+    } catch (err) {
+      if (stopping) {
+        break;
+      }
+      const backoffMs = Math.min(30_000, 1_000 * 2 ** Math.min(retries, 5));
+      retries += 1;
+      console.warn(`provider run error: ${String(err)}; retrying in ${backoffMs}ms`);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      continue;
+    }
+    retries = 0;
+  }
+}
+
+function resolveProviderInstallRunOptions(
+  options: ProviderDaemonInstallOptions,
+): ProviderStartOptions {
+  const resolved: ProviderStartOptions = {
+    listing: options.listing,
+    agent: options.agent,
+    all: options.all,
+    accessToken: options.accessToken,
+    marketBaseUrl: options.marketBaseUrl,
+    maxConcurrency: options.maxConcurrency,
+    heartbeatMs: options.heartbeatMs,
+  };
+  if (resolved.all && resolved.agent) {
+    throw new Error("Do not combine --all with --agent");
+  }
+  if (!resolved.all && !resolved.agent) {
+    throw new Error("provider daemon install requires --agent (or use --all)");
+  }
+  return resolved;
+}
+
+async function providerDaemonInstallCommand(options: ProviderDaemonInstallOptions): Promise<void> {
+  const json = Boolean(options.json);
+  const { stdout, warnings, emit, fail } = createDaemonActionContext({ action: "install", json });
+  const runtimeRaw = options.runtime ? String(options.runtime) : DEFAULT_GATEWAY_DAEMON_RUNTIME;
+  if (!isGatewayDaemonRuntime(runtimeRaw)) {
+    fail('Invalid --runtime (use "node" or "bun")');
+    return;
+  }
+
+  const runOptions = resolveProviderInstallRunOptions(options);
+  const cfg = loadConfig();
+  const { programArguments, workingDirectory } = await resolveProviderProgramArguments({
+    options: {
+      listing: runOptions.listing,
+      agent: runOptions.agent,
+      all: runOptions.all,
+      accessToken: runOptions.accessToken,
+      marketBaseUrl: runOptions.marketBaseUrl,
+      maxConcurrency: runOptions.maxConcurrency,
+      heartbeatMs: runOptions.heartbeatMs,
+    },
+    runtime: runtimeRaw,
+  });
+
+  const service = createProviderService();
+  const loaded = await service.isLoaded({ env: process.env }).catch(() => false);
+  if (loaded && !options.force) {
+    emit({
+      ok: true,
+      result: "already-installed",
+      message: `Provider service already ${service.loadedText}.`,
+    });
+    if (!json) {
+      console.log(`Provider service already ${service.loadedText}.`);
+      console.log("Reinstall with: openclaw provider daemon install --force");
+    }
+    return;
+  }
+
+  const serviceEnvironment = buildServiceEnvironment({
+    env: process.env,
+    port: resolveGatewayPort(cfg),
+    launchdLabel: PROVIDER_LAUNCHD_LABEL,
+  });
+  const environment: Record<string, string | undefined> = {
+    ...serviceEnvironment,
+    OPENCLAW_LAUNCHD_LABEL: PROVIDER_LAUNCHD_LABEL,
+    OPENCLAW_SYSTEMD_UNIT: PROVIDER_SYSTEMD_UNIT,
+    OPENCLAW_WINDOWS_TASK_NAME: PROVIDER_WINDOWS_TASK_NAME,
+    OPENCLAW_TASK_SCRIPT_NAME: PROVIDER_TASK_SCRIPT_NAME,
+    OPENCLAW_LOG_PREFIX: PROVIDER_LOG_PREFIX,
+    OPENCLAW_SERVICE_KIND: "provider",
+  };
+
+  await installDaemonServiceAndEmit({
+    serviceNoun: "Provider",
+    service,
+    warnings,
+    emit,
+    fail,
+    install: async () => {
+      await service.install({
+        env: process.env,
+        stdout,
+        programArguments,
+        workingDirectory,
+        environment,
+        description: "OpenClaw Marketplace Provider",
+      });
+    },
+  });
+}
+
+async function providerDaemonStatusCommand(options: ProviderDaemonLifecycleOptions): Promise<void> {
+  const service = createProviderService();
+  const loaded = await service.isLoaded({ env: process.env }).catch(() => false);
+  const [command, runtime] = await Promise.all([
+    service.readCommand(process.env).catch(() => null),
+    service.readRuntime(process.env).catch((err) => ({ status: "unknown", detail: String(err) })),
+  ]);
+  if (options.json) {
+    console.log(
+      JSON.stringify(
+        {
+          service: {
+            label: service.label,
+            loaded,
+            loadedText: service.loadedText,
+            notLoadedText: service.notLoadedText,
+          },
+          command,
+          runtime,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+  console.log(`Provider service: ${loaded ? service.loadedText : service.notLoadedText}`);
+  if (command?.programArguments?.length) {
+    console.log(`Command: ${command.programArguments.join(" ")}`);
+  }
+  if (command?.sourcePath) {
+    console.log(`Service file: ${command.sourcePath}`);
+  }
+  if (runtime?.status) {
+    console.log(`Runtime: ${runtime.status}`);
+  }
+  if (runtime?.detail) {
+    console.log(`Detail: ${runtime.detail}`);
+  }
+}
+
+async function providerDaemonStartCommand(options: ProviderDaemonLifecycleOptions): Promise<void> {
+  await runServiceStart({
+    serviceNoun: "Provider",
+    service: createProviderService(),
+    renderStartHints: () => ["openclaw provider daemon install"],
+    opts: options,
+  });
+}
+
+async function providerDaemonStopCommand(options: ProviderDaemonLifecycleOptions): Promise<void> {
+  await runServiceStop({
+    serviceNoun: "Provider",
+    service: createProviderService(),
+    opts: options,
+  });
+}
+
+async function providerDaemonRestartCommand(
+  options: ProviderDaemonLifecycleOptions,
+): Promise<void> {
+  await runServiceRestart({
+    serviceNoun: "Provider",
+    service: createProviderService(),
+    renderStartHints: () => ["openclaw provider daemon install"],
+    opts: options,
+  });
+}
+
+async function providerDaemonUninstallCommand(
+  options: ProviderDaemonLifecycleOptions,
+): Promise<void> {
+  await runServiceUninstall({
+    serviceNoun: "Provider",
+    service: createProviderService(),
+    opts: options,
+    stopBeforeUninstall: true,
+    assertNotLoadedAfterUninstall: true,
+  });
+}
+
 async function authLoginCommand(options: AuthLoginOptions): Promise<void> {
   const marketBaseUrl = getMarketBaseUrl(options.marketBaseUrl);
   const clientId = options.clientId ?? "publisher-dev";
@@ -878,7 +1183,9 @@ async function authLoginCommand(options: AuthLoginOptions): Promise<void> {
         publisher: {
           access_token: String(tokenData.access_token),
           refresh_token: tokenData.refresh_token ? String(tokenData.refresh_token) : undefined,
-          expires_at: new Date(Date.now() + Number(tokenData.expires_in ?? 3600) * 1000).toISOString(),
+          expires_at: new Date(
+            Date.now() + Number(tokenData.expires_in ?? 3600) * 1000,
+          ).toISOString(),
           client_id: clientId,
           scope,
         },
@@ -947,7 +1254,10 @@ async function authLogoutCommand(): Promise<void> {
   }
 }
 
-async function remoteAgentAddCommand(nameInput: string, options: RemoteAgentAddOptions): Promise<void> {
+async function remoteAgentAddCommand(
+  nameInput: string,
+  options: RemoteAgentAddOptions,
+): Promise<void> {
   const name = sanitizeRemoteName(nameInput);
   const canonicalId = assertCanonicalId(options.canonicalId);
   const authMode = options.authMode ?? "api_key";
@@ -982,7 +1292,9 @@ async function remoteAgentListCommand(json = false): Promise<void> {
     return;
   }
   if (store.agents.length === 0) {
-    console.log("No remote agents configured. Use: openclaw remote-agent add <name> --canonical-id <publisher/agent>");
+    console.log(
+      "No remote agents configured. Use: openclaw remote-agent add <name> --canonical-id <publisher/agent>",
+    );
     return;
   }
   console.log("Remote agents:");
@@ -1051,7 +1363,9 @@ export async function invokeConfiguredRemoteAgent(params: {
   const store = await readRemoteAgentStore();
   const remote = findRemoteAgentByNameOrNull(store, name);
   if (!remote) {
-    throw new Error(`remote agent "${name}" not found; add it first with openclaw remote-agent add`);
+    throw new Error(
+      `remote agent "${name}" not found; add it first with openclaw remote-agent add`,
+    );
   }
   const marketBaseUrl = getMarketBaseUrl(params.marketBaseUrl);
   const [publisherId, agentId] = remote.canonical_id.split("/");
@@ -1180,7 +1494,11 @@ export function registerMarketplaceCli(program: Command): void {
     .description("Add or update a remote marketplace agent mapping")
     .requiredOption("--canonical-id <publisher/agent>", "Remote canonical agent id")
     .option("--auth-mode <mode>", "Auth mode: login_token | api_key", "api_key")
-    .option("--api-key-env <name>", "API key env var name for api_key mode", "OPENCLAW_REMOTE_API_KEY")
+    .option(
+      "--api-key-env <name>",
+      "API key env var name for api_key mode",
+      "OPENCLAW_REMOTE_API_KEY",
+    )
     .action(async (name: string, options: RemoteAgentAddOptions) => {
       await remoteAgentAddCommand(name, options);
     });
@@ -1236,16 +1554,95 @@ export function registerMarketplaceCli(program: Command): void {
     .command("provider")
     .description("Marketplace provider controls (local daemon + tunnel)");
   provider
-    .command("start")
-    .description("Start long-running provider daemon and open marketplace tunnel")
+    .command("run")
+    .description("Run long-running provider worker in the foreground with reconnects")
     .option("--listing <id>", "Marketplace listing id")
     .option("--agent <id>", "Local OpenClaw agent id to execute (single mode required)")
-    .option("--all", "Auto-connect all listings for this publisher that match local agent ids", false)
+    .option(
+      "--all",
+      "Auto-connect all listings for this publisher that match local agent ids",
+      false,
+    )
     .option("--access-token <token>", "Marketplace publisher access token")
     .option("--market-base-url <url>", "Marketplace API base URL")
     .option("--max-concurrency <n>", "Advertised max concurrency", "1")
     .option("--heartbeat-ms <ms>", "Heartbeat interval in milliseconds", "5000")
     .action(async (options: ProviderStartOptions) => {
-      await providerStartCommand(options);
+      await providerRunCommand(options);
+    });
+  provider
+    .command("start")
+    .description("[deprecated] Alias for `provider run`")
+    .option("--listing <id>", "Marketplace listing id")
+    .option("--agent <id>", "Local OpenClaw agent id to execute (single mode required)")
+    .option(
+      "--all",
+      "Auto-connect all listings for this publisher that match local agent ids",
+      false,
+    )
+    .option("--access-token <token>", "Marketplace publisher access token")
+    .option("--market-base-url <url>", "Marketplace API base URL")
+    .option("--max-concurrency <n>", "Advertised max concurrency", "1")
+    .option("--heartbeat-ms <ms>", "Heartbeat interval in milliseconds", "5000")
+    .action(async (options: ProviderStartOptions) => {
+      await providerRunCommand(options);
+    });
+  const providerDaemon = provider
+    .command("daemon")
+    .description("Manage provider service (launchd/systemd/schtasks)");
+  providerDaemon
+    .command("status")
+    .description("Show provider service status")
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonLifecycleOptions) => {
+      await providerDaemonStatusCommand(options);
+    });
+  providerDaemon
+    .command("install")
+    .description("Install provider service and enable auto-restart")
+    .option("--listing <id>", "Marketplace listing id")
+    .option("--agent <id>", "Local OpenClaw agent id to execute")
+    .option(
+      "--all",
+      "Auto-connect all listings for this publisher that match local agent ids",
+      false,
+    )
+    .option("--access-token <token>", "Marketplace publisher access token")
+    .option("--market-base-url <url>", "Marketplace API base URL")
+    .option("--max-concurrency <n>", "Advertised max concurrency", "1")
+    .option("--heartbeat-ms <ms>", "Heartbeat interval in milliseconds", "5000")
+    .option("--runtime <runtime>", "Daemon runtime (node|bun). Default: node")
+    .option("--force", "Reinstall/overwrite if already installed", false)
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonInstallOptions) => {
+      await providerDaemonInstallCommand(options);
+    });
+  providerDaemon
+    .command("uninstall")
+    .description("Uninstall provider service")
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonLifecycleOptions) => {
+      await providerDaemonUninstallCommand(options);
+    });
+  providerDaemon
+    .command("start")
+    .description("Start provider service")
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonLifecycleOptions) => {
+      await providerDaemonStartCommand(options);
+    });
+  providerDaemon
+    .command("stop")
+    .description("Stop provider service")
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonLifecycleOptions) => {
+      await providerDaemonStopCommand(options);
+    });
+  providerDaemon
+    .command("restart")
+    .description("Restart provider service")
+    .option("--json", "Output JSON", false)
+    .action(async (options: ProviderDaemonLifecycleOptions) => {
+      await providerDaemonRestartCommand(options);
     });
 }

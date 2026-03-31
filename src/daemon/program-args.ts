@@ -247,6 +247,52 @@ export async function resolveGatewayProgramArguments(params: {
   });
 }
 
+export type ProviderProgramArgsOptions = {
+  listing?: string;
+  agent?: string;
+  all?: boolean;
+  accessToken?: string;
+  marketBaseUrl?: string;
+  maxConcurrency?: number;
+  heartbeatMs?: number;
+};
+
+export async function resolveProviderProgramArguments(params: {
+  options: ProviderProgramArgsOptions;
+  dev?: boolean;
+  runtime?: GatewayRuntimePreference;
+  nodePath?: string;
+}): Promise<GatewayProgramArgs> {
+  const args: string[] = ["provider", "run"];
+  if (params.options.listing) {
+    args.push("--listing", String(params.options.listing));
+  }
+  if (params.options.agent) {
+    args.push("--agent", String(params.options.agent));
+  }
+  if (params.options.all) {
+    args.push("--all");
+  }
+  if (params.options.accessToken) {
+    args.push("--access-token", String(params.options.accessToken));
+  }
+  if (params.options.marketBaseUrl) {
+    args.push("--market-base-url", String(params.options.marketBaseUrl));
+  }
+  if (params.options.maxConcurrency !== undefined) {
+    args.push("--max-concurrency", String(params.options.maxConcurrency));
+  }
+  if (params.options.heartbeatMs !== undefined) {
+    args.push("--heartbeat-ms", String(params.options.heartbeatMs));
+  }
+  return await resolveCliProgramArguments({
+    args,
+    dev: params.dev,
+    runtime: params.runtime,
+    nodePath: params.nodePath,
+  });
+}
+
 export async function resolveNodeProgramArguments(params: {
   host: string;
   port: number;
