@@ -7,6 +7,7 @@ const modelsListCommandMock = vi.hoisted(() => vi.fn(async () => {}));
 const modelsStatusCommandMock = vi.hoisted(() => vi.fn(async () => {}));
 const runDaemonStatusMock = vi.hoisted(() => vi.fn(async () => {}));
 const statusJsonCommandMock = vi.hoisted(() => vi.fn(async () => {}));
+const agentsListCommandMock = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("../config-cli.js", () => ({
   runConfigGet: runConfigGetMock,
@@ -24,6 +25,10 @@ vi.mock("../daemon-cli/status.js", () => ({
 
 vi.mock("../../commands/status-json.js", () => ({
   statusJsonCommand: statusJsonCommandMock,
+}));
+
+vi.mock("../../commands/agents.js", () => ({
+  agentsListCommand: agentsListCommandMock,
 }));
 
 describe("program routes", () => {
@@ -193,6 +198,17 @@ describe("program routes", () => {
 
   it("does not match unknown routes", () => {
     expect(findRoutedCommand(["definitely-not-real"])).toBeNull();
+  });
+
+  it("routes agents list and forwards include-remote flag", async () => {
+    const route = expectRoute(["agents", "list"]);
+    await expect(
+      route?.run(["node", "openclaw", "agents", "list", "--json", "--bindings", "--include-remote"]),
+    ).resolves.toBe(true);
+    expect(agentsListCommandMock).toHaveBeenCalledWith(
+      { json: true, bindings: true, includeRemote: true },
+      expect.any(Object),
+    );
   });
 
   it("returns false for config get route when path argument is missing", async () => {

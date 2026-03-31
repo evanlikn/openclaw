@@ -196,6 +196,34 @@ const coreEntries: CoreCliEntry[] = [
   {
     commands: [
       {
+        name: "auth",
+        description: "Marketplace publisher authentication",
+        hasSubcommands: true,
+      },
+      {
+        name: "remote-agent",
+        description: "Manage and invoke marketplace remote agents from local OpenClaw",
+        hasSubcommands: true,
+      },
+      {
+        name: "publish-agent",
+        description: "Publish a local OpenClaw agent to the marketplace",
+        hasSubcommands: false,
+      },
+      {
+        name: "provider",
+        description: "Marketplace provider controls (local daemon + tunnel)",
+        hasSubcommands: true,
+      },
+    ],
+    register: async ({ program }) => {
+      const mod = await import("../marketplace-cli.js");
+      mod.registerMarketplaceCli(program);
+    },
+  },
+  {
+    commands: [
+      {
         name: "status",
         description: "Show channel health and recent session recipients",
         hasSubcommands: false,
@@ -252,7 +280,7 @@ function registerLazyCoreCommand(
   const placeholder = program.command(command.name).description(command.description);
   placeholder.allowUnknownOption(true);
   placeholder.allowExcessArguments(true);
-  placeholder.action(async (...actionArgs) => {
+  placeholder.action(async (...actionArgs: unknown[]) => {
     removeEntryCommands(program, entry);
     await entry.register({ program, ctx, argv: process.argv });
     await reparseProgramFromActionArgs(program, actionArgs);

@@ -1,6 +1,5 @@
 import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
 import { listAgentIds } from "../agents/agent-scope.js";
-import { formatCliCommand } from "../cli/command-format.js";
 import type { CliDeps } from "../cli/deps.js";
 import { withProgress } from "../cli/progress.js";
 import { loadConfig } from "../config/config.js";
@@ -12,6 +11,7 @@ import {
   GATEWAY_CLIENT_NAMES,
   normalizeMessageChannel,
 } from "../utils/message-channel.js";
+import { invokeConfiguredRemoteAgent } from "../cli/marketplace-cli.js";
 import { agentCommand } from "./agent.js";
 import { resolveSessionKeyForRequest } from "./agent/session.js";
 
@@ -97,13 +97,40 @@ export async function agentViaGatewayCommand(opts: AgentCliOpts, runtime: Runtim
   const cfg = loadConfig();
   const agentIdRaw = opts.agent?.trim();
   const agentId = agentIdRaw ? normalizeAgentId(agentIdRaw) : undefined;
+  const knownAgents = listAgentIds(cfg);
+  let invokeRemote = false;
   if (agentId) {
-    const knownAgents = listAgentIds(cfg);
     if (!knownAgents.includes(agentId)) {
-      throw new Error(
-        `Unknown agent id "${agentIdRaw}". Use "${formatCliCommand("openclaw agents list")}" to see configured agents.`,
-      );
+      invokeRemote = true;
     }
+  }
+  if (invokeRemote && agentIdRaw) {
+    const remote = await invokeConfiguredRemoteAgent({
+      name: agentIdRaw,
+      input: body,
+    });
+    const response: GatewayAgentResponse = {
+      runId: remote.request_id,
+      status: "ok",
+      summary: `remote marketplace agent invoked: ${remote.canonical_id}`,
+      result: {
+        payloads: [{ text: remote.output }],
+        meta: {
+          source: "marketplace-remote-agent",
+          canonicalId: remote.canonical_id,
+        },
+      },
+    };
+    if (opts.json) {
+      writeRuntimeJson(runtime, response);
+      return response;
+    }
+    if (remote.output.trim()) {
+      runtime.log(remote.output);
+    } else {
+      runtime.log("No reply from remote agent.");
+    }
+    return response;
   }
   const timeoutSeconds = parseTimeoutSeconds({ cfg, timeout: opts.timeout });
   const gatewayTimeoutMs =
@@ -191,6 +218,13 @@ export async function agentCliCommand(opts: AgentCliOpts, runtime: RuntimeEnv, d
   try {
     return await agentViaGatewayCommand(opts, runtime);
   } catch (err) {
+    const requestedAgent = opts.agent?.trim();
+    if (requestedAgent) {
+      const localAgents = listAgentIds(loadConfig());
+      if (!localAgents.includes(normalizeAgentId(requestedAgent))) {
+        throw err;
+      }
+    }
     runtime.error?.(`Gateway agent failed; falling back to embedded: ${String(err)}`);
     return await agentCommand(localOpts, runtime, deps);
   }

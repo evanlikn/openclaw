@@ -72,6 +72,26 @@ export const CORE_CLI_COMMAND_DESCRIPTORS = [
     hasSubcommands: true,
   },
   {
+    name: "auth",
+    description: "Marketplace publisher authentication",
+    hasSubcommands: true,
+  },
+  {
+    name: "remote-agent",
+    description: "Manage and invoke marketplace remote agents from local OpenClaw",
+    hasSubcommands: true,
+  },
+  {
+    name: "publish-agent",
+    description: "Publish a local OpenClaw agent to the marketplace",
+    hasSubcommands: false,
+  },
+  {
+    name: "provider",
+    description: "Marketplace provider controls (local daemon + tunnel)",
+    hasSubcommands: true,
+  },
+  {
     name: "status",
     description: "Show channel health and recent session recipients",
     hasSubcommands: false,

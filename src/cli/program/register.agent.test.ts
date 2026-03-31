@@ -165,6 +165,19 @@ describe("registerAgentCommands", () => {
       {
         json: true,
         bindings: true,
+        includeRemote: false,
+      },
+      runtime,
+    );
+  });
+
+  it("forwards agents list include-remote option", async () => {
+    await runCli(["agents", "list", "--include-remote"]);
+    expect(agentsListCommandMock).toHaveBeenCalledWith(
+      {
+        json: false,
+        bindings: false,
+        includeRemote: true,
       },
       runtime,
     );

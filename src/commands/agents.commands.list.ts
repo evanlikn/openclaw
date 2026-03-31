@@ -1,4 +1,7 @@
 import { formatCliCommand } from "../cli/command-format.js";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { listRouteBindings } from "../config/bindings.js";
 import type { AgentRouteBinding } from "../config/types.js";
 import { normalizeAgentId } from "../routing/session-key.js";
@@ -18,6 +21,7 @@ import {
 type AgentsListOptions = {
   json?: boolean;
   bindings?: boolean;
+  includeRemote?: boolean;
 };
 
 function formatSummary(summary: AgentSummary) {
@@ -72,6 +76,59 @@ function formatSummary(summary: AgentSummary) {
   return lines.join("\n");
 }
 
+type RemoteAgentSummary = {
+  id: string;
+  canonicalId: string;
+  authMode: "login_token" | "api_key";
+  apiKeyEnv?: string;
+  updatedAt?: string;
+};
+
+const REMOTE_AGENT_STORE_PATH = path.join(os.homedir(), ".openclaw", "marketplace-remote-agents.json");
+
+async function readRemoteAgentSummaries(): Promise<RemoteAgentSummary[]> {
+  try {
+    const raw = await fs.readFile(REMOTE_AGENT_STORE_PATH, "utf8");
+    const parsed = JSON.parse(raw) as {
+      agents?: Array<{
+        name?: string;
+        canonical_id?: string;
+        auth_mode?: "login_token" | "api_key";
+        api_key_env?: string;
+        updated_at?: string;
+      }>;
+    };
+    if (!Array.isArray(parsed.agents)) {
+      return [];
+    }
+    return parsed.agents
+      .map((item) => ({
+        id: normalizeAgentId(item.name),
+        canonicalId: String(item.canonical_id ?? "").trim(),
+        authMode: item.auth_mode === "login_token" ? "login_token" : "api_key",
+        apiKeyEnv: item.api_key_env,
+        updatedAt: item.updated_at,
+      }))
+      .filter((item) => Boolean(item.id && item.canonicalId));
+  } catch {
+    return [];
+  }
+}
+
+function formatRemoteSummary(summary: RemoteAgentSummary) {
+  const lines = [`- ${summary.id} (remote)`];
+  lines.push(`  Canonical ID: ${summary.canonicalId}`);
+  const authLine =
+    summary.authMode === "api_key"
+      ? `api_key${summary.apiKeyEnv ? ` (env: ${summary.apiKeyEnv})` : ""}`
+      : "login_token";
+  lines.push(`  Auth: ${authLine}`);
+  if (summary.updatedAt) {
+    lines.push(`  Updated: ${summary.updatedAt}`);
+  }
+  return lines.join("\n");
+}
+
 export async function agentsListCommand(
   opts: AgentsListOptions,
   runtime: RuntimeEnv = defaultRuntime,
@@ -121,12 +178,40 @@ export async function agentsListCommand(
     }
   }
 
+  const remoteSummaries = opts.includeRemote ? await readRemoteAgentSummaries() : [];
+
   if (opts.json) {
-    writeRuntimeJson(runtime, summaries);
+    if (!opts.includeRemote) {
+      writeRuntimeJson(runtime, summaries);
+      return;
+    }
+    const merged = [
+      ...summaries.map((summary) => ({
+        source: "local" as const,
+        ...summary,
+      })),
+      ...remoteSummaries.map((summary) => ({
+        source: "remote" as const,
+        id: summary.id,
+        canonicalId: summary.canonicalId,
+        authMode: summary.authMode,
+        apiKeyEnv: summary.apiKeyEnv,
+        updatedAt: summary.updatedAt,
+      })),
+    ];
+    writeRuntimeJson(runtime, merged);
     return;
   }
 
   const lines = ["Agents:", ...summaries.map(formatSummary)];
+  if (opts.includeRemote) {
+    if (remoteSummaries.length > 0) {
+      lines.push("Remote marketplace agents:");
+      lines.push(...remoteSummaries.map(formatRemoteSummary));
+    } else {
+      lines.push("Remote marketplace agents: none");
+    }
+  }
   lines.push("Routing rules map channel/account/peer to an agent. Use --bindings for full rules.");
   lines.push(
     `Channel status reflects local config/creds. For live health: ${formatCliCommand("openclaw channels status --probe")}.`,

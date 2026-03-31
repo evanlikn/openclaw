@@ -145,8 +145,9 @@ const routeAgentsList: RouteSpec = {
   run: async (argv) => {
     const json = hasFlag(argv, "--json");
     const bindings = hasFlag(argv, "--bindings");
+    const includeRemote = hasFlag(argv, "--include-remote");
     const { agentsListCommand } = await import("../../commands/agents.js");
-    await agentsListCommand({ json, bindings }, defaultRuntime);
+    await agentsListCommand({ json, bindings, includeRemote }, defaultRuntime);
     return true;
   },
 };
